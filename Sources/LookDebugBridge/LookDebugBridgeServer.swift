@@ -5,6 +5,8 @@ import UIKit
 typealias LookDebugCurrentViewControllerProvider = @MainActor () -> UIViewController?
 
 final class LookDebugBridgeServer {
+    static let defaultPortAttemptCount = 16
+
     /// 监听器对外状态（idle/starting/ready/failed/cancelled）
     enum State: Equatable {
         case idle
@@ -14,22 +16,40 @@ final class LookDebugBridgeServer {
         case cancelled
     }
 
-    private let port: UInt16
+    private let startingPort: UInt16
+    private let portAttemptCount: Int
     private let router: LookDebugBridgeRouter
     /// 可选鉴权 token：配置后所有接口需校验请求头 X-LookDebug-Token
     private let token: String?
     private let queue = DispatchQueue(label: "com.shuxia.lookdebug.bridge")
     private var listener: NWListener?
     private var stateHandler: ((State) -> Void)?
+    private var connectionHandler: ((NWConnection) -> Void)?
+    private var portSequence: LookDebugPortSequence
+    private var listenerGeneration = 0
+    private let activePortLock = NSLock()
+    private var currentActivePort: UInt16
     /// 当前监听端口（只读暴露，供 /debug/identity 等只读接口回读）
-    var activePort: UInt16 { port }
+    var activePort: UInt16 {
+        activePortLock.lock()
+        defer { activePortLock.unlock() }
+        return currentActivePort
+    }
     /// listener 是否已进入终态（failed/cancelled），幂等去重避免 failed→cancelled 竞态覆盖
     /// 仅在 queue 线程（handleListenerState）读写，避免跨线程竞争
     private var reachedTerminalState = false
 
     @MainActor
-    init(port: UInt16 = 37777, router: LookDebugBridgeRouter? = nil, token: String? = nil) {
-        self.port = port
+    init(
+        port: UInt16 = 37777,
+        portAttemptCount: Int = LookDebugBridgeServer.defaultPortAttemptCount,
+        router: LookDebugBridgeRouter? = nil,
+        token: String? = nil
+    ) {
+        self.startingPort = port
+        self.portAttemptCount = max(1, portAttemptCount)
+        self.portSequence = LookDebugPortSequence(startPort: port, attemptCount: max(1, portAttemptCount))
+        self.currentActivePort = port
         self.router = router ?? LookDebugBridgeRouter()
         self.token = token
     }
@@ -43,43 +63,94 @@ final class LookDebugBridgeServer {
         self.stateHandler = onStateChange
         // 重置终态标记（在 listener.start 之前同步执行，建立 happens-before 到 queue 上的 handler）
         reachedTerminalState = false
-        onStateChange?(.starting)
-
-        let parameters = NWParameters.tcp
-        // iOS 26 真机修复：避免端口 TIME_WAIT 导致 NWListener 启动失败，保留 reuse
-        // 注意：不要改 requiredLocalEndpoint，隧道连接来自设备 utun 接口不是回环
-        parameters.allowLocalEndpointReuse = true
-        let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
-        listener.newConnectionHandler = { [weak self] connection in
+        listenerGeneration = 0
+        portSequence = LookDebugPortSequence(startPort: startingPort, attemptCount: portAttemptCount)
+        setActivePort(startingPort)
+        connectionHandler = { [weak self] connection in
             self?.handle(connection: connection, currentViewControllerProvider: currentViewControllerProvider)
         }
-        listener.stateUpdateHandler = { [weak self] state in
-            self?.handleListenerState(state)
+        onStateChange?(.starting)
+
+        if let error = startNextListener() {
+            finishWithFailure(error)
         }
-        listener.start(queue: queue)
-        self.listener = listener
-        LookDebugBridge.log("listening on \(port)", category: "bridge")
     }
 
-    private func handleListenerState(_ state: NWListener.State) {
+    /// Starts the first bindable port in the configured range. NWListener can report EADDRINUSE
+    /// synchronously here; asynchronous bind failures are advanced in handleListenerState.
+    @discardableResult
+    private func startNextListener() -> Error? {
+        var lastError: Error?
+        while let port = portSequence.next() {
+            listenerGeneration += 1
+            let generation = listenerGeneration
+            let parameters = NWParameters.tcp
+            // iOS 26 真机修复：避免端口 TIME_WAIT 导致 NWListener 启动失败，保留 reuse
+            // 注意：不要改 requiredLocalEndpoint，隧道连接来自设备 utun 接口不是回环
+            parameters.allowLocalEndpointReuse = true
+
+            do {
+                let listener = try NWListener(
+                    using: parameters,
+                    on: NWEndpoint.Port(rawValue: port)!
+                )
+                listener.newConnectionHandler = connectionHandler
+                listener.stateUpdateHandler = { [weak self] state in
+                    self?.handleListenerState(state, generation: generation, port: port)
+                }
+                self.listener = listener
+                listener.start(queue: queue)
+                LookDebugBridge.log("trying bridge port \(port)", category: "bridge")
+                return nil
+            } catch {
+                lastError = error
+                LookDebugBridge.log(
+                    "bridge port \(port) unavailable: \(error)",
+                    level: "error",
+                    category: "bridge"
+                )
+            }
+        }
+
+        return lastError ?? NSError(
+            domain: "LookDebugBridgeServer",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "no available bridge ports"]
+        )
+    }
+
+    private func handleListenerState(
+        _ state: NWListener.State,
+        generation: Int,
+        port: UInt16
+    ) {
         #if DEBUG
         print("[LookDebugBridge] listener state: \(state)")
         #endif
+        guard generation == listenerGeneration else {
+            return
+        }
         switch state {
         case .ready:
             // ready 不是终态，listener 仍可能后续 failed；直接上报
+            setActivePort(port)
+            LookDebugBridge.log("listening on \(port)", category: "bridge")
             notifyState(.ready)
         case .failed(let error):
-            // 幂等去重：已进入终态则忽略（避免 failed 后 cancel 触发的 cancelled 覆盖 failed 状态）
+            // 端口占用等绑定失败继续尝试后续端口；全部耗尽后才进入终态。
             guard !reachedTerminalState else { return }
-            reachedTerminalState = true
-            LookDebugBridge.log("server failed: \(error)", level: "error", category: "bridge")
-            // 失败时清理 listener；cancel() 会再触发 .cancelled，但已被 reachedTerminalState 拦截
+            LookDebugBridge.log(
+                "bridge port \(port) failed: \(error)",
+                level: "error",
+                category: "bridge"
+            )
             listener?.cancel()
             self.listener = nil
-            notifyState(.failed)
+            if let nextError = startNextListener() {
+                finishWithFailure(nextError)
+            }
         case .cancelled:
-            // 幂等去重：failed 引起的 cancelled 会被拦截，仅处理非 failed 引起的主动 cancel
+            // failed→cancel 的旧 generation 会被上方 guard 拦截，仅处理主动 cancel
             guard !reachedTerminalState else { return }
             reachedTerminalState = true
             self.listener = nil
@@ -87,6 +158,21 @@ final class LookDebugBridgeServer {
         default:
             break
         }
+    }
+
+    private func finishWithFailure(_ error: Error) {
+        guard !reachedTerminalState else { return }
+        reachedTerminalState = true
+        LookDebugBridge.log("server failed: \(error)", level: "error", category: "bridge")
+        listener?.cancel()
+        listener = nil
+        notifyState(.failed)
+    }
+
+    private func setActivePort(_ port: UInt16) {
+        activePortLock.lock()
+        currentActivePort = port
+        activePortLock.unlock()
     }
 
     /// 状态上报：通过 Task @MainActor 投递到主线程，queue 线程不直接调上层 @MainActor 闭包

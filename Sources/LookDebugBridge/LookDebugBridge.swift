@@ -102,7 +102,7 @@ public final class LookDebugBridge {
     /// 当前桥接状态（只读）
     public var currentState: State { state }
 
-    /// 当前监听端口（只读，与 init 时传入的 port 一致；默认 37777）
+    /// 当前实际监听端口；默认从 37777 开始，端口被占用时自动向后回退。
     public var activePort: UInt16 { server.activePort }
 
     public func startIfNeeded() {

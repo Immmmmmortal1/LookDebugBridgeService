@@ -45,14 +45,16 @@ The bridge provides semantic page IDs, stable element IDs, UIWindow/UIView hiera
 
 ## 端口与会话
 
-- 默认监听端口 `37777`（`LookDebugBridge.init(port: UInt16 = 37777)`）；同一台真机/同一个 App 只暴露这一个端口，连续会话直接复用。
-- CoreDevice 直连：iOS 17+ 真机优先走 CoreDevice tunnel，MCP 直接访问 `tunnelIP:37777`，无需 iproxy。
-- iproxy 回退：旧设备走 `iproxy <localPort>:37777`，`localPort` 由 Mac 侧动态分配，远端始终是 `37777`。
+- 起始监听端口为 `37777`（`LookDebugBridge.init(port: UInt16 = 37777)`）。端口被占用时，App 自动尝试后续端口，默认最多 16 个（`37777...37792`）。
+- `/debug/identity` 的 `port` 和 `LookDebugBridge.shared.activePort` 返回真正绑定成功的端口，而不是起始端口。
+- 端口回退发生在 App 进程内，真机和模拟器构建均适用；MCP 自动发现当前仍只覆盖物理设备。
+- CoreDevice 直连：iOS 17+ 真机优先走 CoreDevice tunnel，MCP 扫描端口范围并访问 `tunnelIP:<activePort>`，无需 iproxy。
+- iproxy 回退：旧设备走 `iproxy <localPort>:<activePort>`，`localPort` 由 Mac 侧动态分配。
 - `sessionID` 是上下文标记，不是并发隔离：
   - 初始值来自环境变量 `DEV_FLOW_SESSION_ID` / `CODEX_THREAD_ID` / `CURSOR_CONVERSATION_ID`，读不到则为 `"local"`。
   - 真机 App 经 `devicectl launch` 启动无法注入环境变量，Mac 侧 MCP 在确认桥后通过 `POST /debug/session` 运行时注入真实会话 id。
   - `sessionID` 用于日志返回值和 `/debug/identity` 匹配目标 App；多个 MCP 会话并发控制同一 App 仍需后续 ownership/lease 机制。
-- 连续会话 release 后下个会话可正常连接：`/debug/session` 可被覆盖式注入，NWListener 端口 `37777` 在 TIME_WAIT 后由 `allowLocalEndpointReuse` 复用。
+- 连续会话 release 后下个会话可正常连接：App 优先复用 `37777`，仍被其他 App 占用时自动回退到范围内下一个空闲端口。
 
 ## 鉴权（可选）
 
