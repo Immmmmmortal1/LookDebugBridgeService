@@ -168,3 +168,5 @@ git config core.hooksPath .githooks
 - 如果已发布的 tag 指向错误版本，必须先修正 Podspec、提交，再明确校正对应 tag，并清理使用方的 CocoaPods 外部依赖缓存后重新解析。
 
 默认 webhook 地址内置于 `.githooks/pre-push`，可用环境变量 `LOOKDEBUG_LARK_WEBHOOK` 覆盖。
+
+固定工程端口可使用 `LookDebugBridge(port: 37777, portAttemptCount: 1)`，必须由调用方强引用该实例；这样端口占用时直接失败，不会误占其他工程的保留端口。默认构造行为保持原有 16 端口回退，旧工程需更新启动代码才能采用固定绑定。

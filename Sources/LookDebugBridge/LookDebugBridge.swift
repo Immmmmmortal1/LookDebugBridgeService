@@ -72,13 +72,13 @@ public final class LookDebugBridge {
     private let server: LookDebugBridgeServer
     private var state: State = .idle
 
-    public convenience init(port: UInt16 = 37777) {
+    public convenience init(port: UInt16 = 37777, portAttemptCount: Int = 16) {
         // 可选 token：环境变量 LOOKDEBUG_TOKEN 配置后所有接口需校验 X-LookDebug-Token
         // 未配置时全部放行（兼容模式，保持现有用户不受影响）
         let token = ProcessInfo.processInfo.environment["LOOKDEBUG_TOKEN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedToken = (token?.isEmpty == false) ? token : nil
-        self.init(server: LookDebugBridgeServer(port: port, token: normalizedToken))
+        self.init(server: LookDebugBridgeServer(port: port, portAttemptCount: portAttemptCount, token: normalizedToken))
     }
 
     public nonisolated static func log(
